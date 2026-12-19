@@ -1,0 +1,642 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Ultra Nintendo • Player Two Start</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1020px;padding:4vh 22px;color:#eff0ef;background:#111217;font:15px system-ui}header,nav,footer{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:22px}h1{font:bold italic clamp(24px,4vw,40px) Arial;letter-spacing:-1.6px;margin:4px 0}small,b{color:#ffcc70;font:bold 11px monospace;letter-spacing:2px}button,a{font:600 14px system-ui;cursor:pointer;background:#272931;border:1px solid #42444c;border-radius:7px;padding:10px 14px;color:white;text-decoration:none}button:hover,a:hover{border-color:#ffcc70}#load{background:#ffcc70;color:#19171a}main{display:grid;grid-template-columns:minmax(0,1fr) 245px;gap:26px}canvas{width:100%;image-rendering:pixelated;background:black;display:block;aspect-ratio:4/3}canvas:fullscreen{object-fit:contain;height:100vh}aside{padding-top:12px}h2{font-size:30px;margin:10px 0;overflow-wrap:anywhere}p,footer{color:#b5b7c2;line-height:1.6}hr{border:0;border-top:1px solid #383842;margin:22px 0}footer{margin-top:15px;justify-content:space-between;font:13px monospace}#ports{color:#68e5da}audio{width:100%}@media(max-width:750px){main{display:block}aside{margin-top:15px}}
+</style>
+<header><div><small>PLAYER TWO START &nbsp; / &nbsp; 1997</small><h1>ULTRA NINTENDO</h1></div><nav><button id=load>Open GigaDisc</button><button id=demo>Afterglow</button><button id=prism>Prism 3D</button><a href="SNES-CD.html">SNES-CD ↗</a></nav></header>
+<main><section><canvas width=320 height=240></canvas><footer><nav><button id=pause>Pause</button><button id=reset>Reset</button><button id=sound>Sound off</button><button id=full>Expand</button></nav><span id=ports></span></footer></section>
+<aside><small>● &nbsp; GIGADISC &nbsp; / &nbsp; UGD1</small><h2></h2><p id=guide>Fly through the cyan gates. A miss breaks your streak. Gold digits show your best run.</p><p id=keys>Enter to launch<br>← → or left stick to steer<br>Space to pause</p><hr><b>DISC DRIVE</b><p id=status role=status></p><hr><button id=music>Open audio tracks</button><audio hidden controls></audio><input hidden type=file accept=".ugd"><input hidden multiple type=file accept="audio/*"></aside></main>
+<script>
+'use strict';
+
+const EX = {
+  Interrupt: 0, AddressLoad: 4, AddressStore: 5, BusFetch: 6, BusData: 7,
+  Syscall: 8, Break: 9, Reserved: 10, Coprocessor: 11, Overflow: 12
+};
+const BEV = 0x00400000;
+const IRQ_MASK = 0xff00;
+const signed16 = value => (value << 16) >> 16;
+const signed32 = value => value | 0;
+const unsigned32 = value => value >>> 0;
+
+class CPUFault {
+  constructor(code, address, coprocessor = 0) {
+    this.code = code;
+    this.address = address;
+    this.coprocessor = coprocessor;
+  }
+}
+
+class N32CPU {
+  constructor(bus) {
+    this.bus = bus;
+    this.regs = new Uint32Array(32);
+    this.cop0 = new Uint32Array(32);
+    this.cop2Data = new Uint32Array(32);
+    this.cop2Control = new Uint32Array(32);
+    this.loadSlot = {reg: 0, value: 0};
+    this.flight = {instruction: 0, remaining: 0, wait: 0, reason: '', fault: null};
+    this.reset();
+  }
+
+  reset() {
+    this.regs.fill(0);
+    this.cop0.fill(0);
+    this.cop2Data.fill(0);
+    this.cop2Control.fill(0);
+    this.pc = 0xbfc00000;
+    this.hi = 0;
+    this.lo = 0;
+    this.cop0[12] = BEV;
+    this.branch = null;
+    this.load = null;
+    this.inFlight = null;
+    this.sleeping = false;
+    this.cycles = 0;
+    this.activeCycles = 0;
+    this.idleCycles = 0;
+    this.lastDiagnostic = null;
+  }
+
+  setIRQ(line, asserted) {
+    if (!Number.isInteger(line) || line < 0 || line > 7) throw new RangeError('Invalid CPU IRQ line');
+    const mask = 1 << (line + 8);
+    this.cop0[13] = asserted ? this.cop0[13] | mask : this.cop0[13] & ~mask;
+  }
+
+  getIRQ(line) {
+    if (!Number.isInteger(line) || line < 0 || line > 7) throw new RangeError('Invalid CPU IRQ line');
+    return Boolean(this.cop0[13] & (1 << (line + 8)));
+  }
+
+  hasEnabledIRQ() {
+    const status = this.cop0[12];
+    return Boolean((status & 1) && (status & this.cop0[13] & IRQ_MASK));
+  }
+
+  halt() {
+    this.sleeping = !this.hasEnabledIRQ();
+  }
+
+  translate(address, alignment, store, virtualAddress) {
+    if (address % alignment !== 0 || address >= 0xc0000000 ||
+        (address >= 0x80000000 && (this.cop0[12] & 2))) {
+      throw new CPUFault(store ? EX.AddressStore : EX.AddressLoad, virtualAddress);
+    }
+    return address < 0x80000000 ? address : address & 0x1fffffff;
+  }
+
+  transfer(address, width, op, value, virtualAddress = address, byteMask = 15) {
+    const store = op === 'write';
+    const physical = this.translate(address, width, store, virtualAddress);
+    if (!store) {
+      const direct = this.bus.readPrimary?.(physical, width);
+      if (direct !== undefined) return direct;
+    }
+    const direction = store ? 'write' : 'read';
+    const context = { pc: this.pc, address: physical, virtualAddress, width, direction, fetch: op === 'fetch' };
+    try {
+      if (store && byteMask !== 15) {
+        context.byteMask = byteMask;
+        // Masked writes must accept or reject all selected lanes together.
+        if (this.bus.writeMaskedWord && this.bus.writeMaskedWord(physical, value, byteMask, context) !== false) return;
+      } else if (store) {
+        if (this.bus.write(physical, width, value, context) !== false) return;
+      } else {
+        const result = this.bus.read(physical, width, context);
+        if (Number.isInteger(result)) return result >>> 0;
+      }
+    } catch (error) {
+      context.message = error instanceof Error ? error.message : String(error);
+    }
+    this.lastDiagnostic = context;
+    if (typeof this.bus?.diagnostic === 'function') this.bus.diagnostic(context);
+    throw new CPUFault(op === 'fetch' ? EX.BusFetch : EX.BusData);
+  }
+
+  exception(fault, branch = this.branch) {
+    const status = this.cop0[12];
+    this.cop0[12] = (status & ~0x3f) | ((status << 2) & 0x3f);
+    this.cop0[13] = (this.cop0[13] & IRQ_MASK) | (fault.code << 2) |
+      (fault.coprocessor << 28) | (branch ? 0x80000000 : 0);
+    this.cop0[14] = branch ? branch.pc : this.pc;
+    if (fault.address !== undefined) this.cop0[8] = fault.address;
+    this.pc = status & BEV ? 0xbfc00180 : 0x80000080;
+    this.branch = null;
+    this.sleeping = false;
+  }
+
+  commitLoad() {
+    if (this.load?.reg) this.regs[this.load.reg] = this.load.value;
+    this.load = null;
+  }
+
+  issue() {
+    if (this.sleeping && !this.hasEnabledIRQ()) return false;
+    this.sleeping = false;
+    if (!this.branch && this.hasEnabledIRQ()) {
+      this.commitLoad();
+      this.exception(new CPUFault(EX.Interrupt));
+    }
+    const flight = this.flight;
+    flight.wait = 0;
+    flight.fault = null;
+    try {
+      const instruction = this.transfer(this.pc, 4, 'fetch');
+      const op = instruction >>> 26;
+      flight.instruction = instruction;
+      flight.remaining = this.cost(instruction);
+      this.inFlight = flight;
+      const gpu = this.bus.gpu;
+      if (gpu && gpu.busyUntil > this.cycles && (op >= 32 || (this.pc & 0x1ff00000) === 0x1f000000)) {
+        gpu.interlock(this, flight);
+      }
+    } catch (fault) {
+      if (!(fault instanceof CPUFault)) throw fault;
+      flight.instruction = 0;
+      flight.fault = fault;
+      flight.remaining = 1;
+      this.inFlight = flight;
+    }
+    return true;
+  }
+
+  cost(instruction) {
+    const op = instruction >>> 26;
+    const fn = instruction & 63;
+    if (op === 0) {
+      if (fn === 24 || fn === 25) return 8;
+      if (fn === 26 || fn === 27) return 36;
+    }
+    if (op === 16 || op === 18) {
+      const rs = (instruction >>> 21) & 31;
+      if (rs === 0 || (op === 18 && rs === 2)) return 2;
+      if (op === 18 && rs >= 16 && this.cop0[12] & 0x40000000) {
+        if (fn === 1) return 12;
+        if (fn === 3) return 32;
+      }
+    }
+    if ((op >= 32 && op <= 38) || (op >= 48 && op <= 51)) return 2;
+    return 1;
+  }
+
+  advance(cycles) {
+    if (!this.inFlight && !this.issue()) {
+      this.cycles += cycles;
+      this.idleCycles += cycles;
+      return cycles;
+    }
+    const flight = this.inFlight;
+    const used = Math.min(cycles, flight.remaining);
+    // An interlocked access stays in flight across scheduler slices and IRQs.
+    // The bus transaction and any delayed load happen once, at retirement.
+    if (flight.wait > 0) {
+      const blocked = Math.min(used, flight.wait);
+      this.bus.gpu.stats[flight.reason] += blocked;
+      flight.wait -= blocked;
+    }
+    this.cycles += used;
+    this.activeCycles += used;
+    flight.remaining -= used;
+    if (flight.remaining === 0) {
+      const { instruction, fault } = flight;
+      this.inFlight = null;
+      this.retire(instruction, fault);
+    }
+    return used;
+  }
+
+  step() {
+    if (!this.inFlight && !this.issue()) return this.advance(1);
+    return this.advance(this.inFlight.remaining);
+  }
+
+  runCycles(cycles) {
+    if (!Number.isSafeInteger(cycles) || cycles < 0) throw new RangeError('Invalid CPU cycle count');
+    let remaining = cycles;
+    while (remaining > 0) remaining -= this.advance(remaining);
+    return cycles;
+  }
+
+  retire(instruction, fetchFault) {
+    const branch = this.branch;
+    this.branch = null;
+    const rs = (instruction >>> 21) & 31;
+    const rt = (instruction >>> 16) & 31;
+    const a = rs ? this.regs[rs] : 0;
+    const b = rt ? this.regs[rt] : 0;
+    const sameLoadTarget = this.load?.reg === rt;
+    const merge = sameLoadTarget ? this.load.value : b;
+    this.commitLoad();
+    try {
+      if (fetchFault) throw fetchFault;
+      this.execute(instruction, a, b, merge);
+      // A second successful load replaces the first before either reaches this GPR.
+      if (sameLoadTarget && this.load) this.regs[rt] = b;
+      this.pc = branch ? branch.target : unsigned32(this.pc + 4);
+    } catch (fault) {
+      if (!(fault instanceof CPUFault)) throw fault;
+      this.exception(fault, branch);
+    }
+    this.regs[0] = 0;
+  }
+
+  scheduleBranch(target) {
+    this.branch = { pc: this.pc, target: unsigned32(target) };
+  }
+
+  checked(result) {
+    if (result < -0x80000000 || result > 0x7fffffff) throw new CPUFault(EX.Overflow);
+    return result;
+  }
+
+  conditionalBranch(offset, taken) {
+    this.scheduleBranch(this.pc + (taken ? 4 + 4 * offset : 8));
+  }
+
+  writeReg(reg, value) {
+    if (reg) this.regs[reg] = value;
+  }
+
+  delayLoad(reg, value) {
+    if (!reg) return;
+    this.loadSlot.reg = reg;
+    this.loadSlot.value = unsigned32(value);
+    this.load = this.loadSlot;
+  }
+
+  execute(instruction, a, b, merge) {
+    const op = instruction >>> 26;
+    const rs = (instruction >>> 21) & 31;
+    const rt = (instruction >>> 16) & 31;
+    const rd = (instruction >>> 11) & 31;
+    const shift = (instruction >>> 6) & 31;
+    const fn = instruction & 63;
+    const imm = instruction & 65535;
+    const offset = signed16(imm);
+    const address = unsigned32(a + offset);
+    const link = unsigned32(this.pc + 8);
+
+    switch (op) {
+      case 0:
+        this.special(rs, rt, rd, shift, fn, a, b, link);
+        return;
+      case 1:
+        if (rt === 16 || rt === 17) this.writeReg(31, link);
+        if (rt === 0 || rt === 16) return this.conditionalBranch(offset, signed32(a) < 0);
+        if (rt === 1 || rt === 17) return this.conditionalBranch(offset, signed32(a) >= 0);
+        break;
+      case 3:
+        this.writeReg(31, link);
+        // JAL uses the same destination encoding as J.
+      case 2:
+        return this.scheduleBranch(((this.pc + 4) & 0xf0000000) | ((instruction & 0x03ffffff) << 2));
+      case 4: return this.conditionalBranch(offset, a === b);
+      case 5: return this.conditionalBranch(offset, a !== b);
+      case 6: if (rt === 0) return this.conditionalBranch(offset, signed32(a) <= 0); break;
+      case 7: if (rt === 0) return this.conditionalBranch(offset, signed32(a) > 0); break;
+      case 8: return this.writeReg(rt, this.checked(signed32(a) + offset));
+      case 9: return this.writeReg(rt, a + offset);
+      case 10: return this.writeReg(rt, Number(signed32(a) < offset));
+      case 11: return this.writeReg(rt, Number(a < unsigned32(offset)));
+      case 12: return this.writeReg(rt, a & imm);
+      case 13: return this.writeReg(rt, a | imm);
+      case 14: return this.writeReg(rt, a ^ imm);
+      case 15: if (rs === 0) return this.writeReg(rt, imm << 16); break;
+      case 16: case 17: case 18: case 19:
+        return this.coprocessor(op & 3, instruction, rs, rt, rd, b);
+      case 32: return this.delayLoad(rt, (this.transfer(address, 1, 'read') << 24) >> 24);
+      case 33: return this.delayLoad(rt, signed16(this.transfer(address, 2, 'read')));
+      case 34: return this.delayLoad(rt, this.mergeLoad(address, merge, true));
+      case 35: return this.delayLoad(rt, this.transfer(address, 4, 'read'));
+      case 36: return this.delayLoad(rt, this.transfer(address, 1, 'read') & 255);
+      case 37: return this.delayLoad(rt, this.transfer(address, 2, 'read') & 65535);
+      case 38: return this.delayLoad(rt, this.mergeLoad(address, merge, false));
+      case 40: this.transfer(address, 1, 'write', b & 255); return;
+      case 41: this.transfer(address, 2, 'write', b & 65535); return;
+      case 42: this.mergeStore(address, b, true); return;
+      case 43: this.transfer(address, 4, 'write', b); return;
+      case 46: this.mergeStore(address, b, false); return;
+      case 48: case 49: case 50: case 51:
+        this.checkCoprocessor(op & 3);
+        if (op === 50) {
+          this.cop2Data[rt] = this.transfer(address, 4, 'read');
+          return;
+        }
+        break;
+      case 56: case 57: case 58: case 59:
+        this.checkCoprocessor(op & 3);
+        if (op === 58) {
+          this.transfer(address, 4, 'write', this.cop2Data[rt]);
+          return;
+        }
+        break;
+    }
+    throw new CPUFault(EX.Reserved);
+  }
+
+  special(rs, rt, rd, shift, fn, a, b, link) {
+    switch (fn) {
+      case 0: if (rs === 0) return this.writeReg(rd, b << shift); break;
+      case 2: if (rs === 0) return this.writeReg(rd, b >>> shift); break;
+      case 3: if (rs === 0) return this.writeReg(rd, signed32(b) >> shift); break;
+      case 4: if (shift === 0) return this.writeReg(rd, b << (a & 31)); break;
+      case 6: if (shift === 0) return this.writeReg(rd, b >>> (a & 31)); break;
+      case 7: if (shift === 0) return this.writeReg(rd, signed32(b) >> (a & 31)); break;
+      case 8: if ((rt | rd | shift) === 0) return this.scheduleBranch(a); break;
+      case 9:
+        if ((rt | shift) === 0) {
+          this.writeReg(rd, link);
+          return this.scheduleBranch(a);
+        }
+        break;
+      case 12: throw new CPUFault(EX.Syscall);
+      case 13: throw new CPUFault(EX.Break);
+      case 16: if ((rs | rt | shift) === 0) return this.writeReg(rd, this.hi); break;
+      case 17: if ((rt | rd | shift) === 0) { this.hi = a; return; } break;
+      case 18: if ((rs | rt | shift) === 0) return this.writeReg(rd, this.lo); break;
+      case 19: if ((rt | rd | shift) === 0) { this.lo = a; return; } break;
+      case 24: case 25:
+        if ((rd | shift) === 0) return this.multiply(a, b, fn === 24);
+        break;
+      case 26: case 27:
+        if ((rd | shift) === 0) return this.divide(a, b, fn === 26);
+        break;
+      case 32: if (shift === 0) return this.writeReg(rd, this.checked(signed32(a) + signed32(b))); break;
+      case 33: if (shift === 0) return this.writeReg(rd, a + b); break;
+      case 34: if (shift === 0) return this.writeReg(rd, this.checked(signed32(a) - signed32(b))); break;
+      case 35: if (shift === 0) return this.writeReg(rd, a - b); break;
+      case 36: if (shift === 0) return this.writeReg(rd, a & b); break;
+      case 37: if (shift === 0) return this.writeReg(rd, a | b); break;
+      case 38: if (shift === 0) return this.writeReg(rd, a ^ b); break;
+      case 39: if (shift === 0) return this.writeReg(rd, ~(a | b)); break;
+      case 42: if (shift === 0) return this.writeReg(rd, Number(signed32(a) < signed32(b))); break;
+      case 43: if (shift === 0) return this.writeReg(rd, Number(a < b)); break;
+    }
+    throw new CPUFault(EX.Reserved);
+  }
+
+  multiply(a, b, signed) {
+    const aLow = a & 65535, aHigh = a >>> 16;
+    const bLow = b & 65535, bHigh = b >>> 16;
+    // The cross terms fit in 33 bits, within exact Number arithmetic.
+    const cross = aHigh * bLow + aLow * bHigh + ((aLow * bLow) >>> 16);
+    let high = aHigh * bHigh + Math.floor(cross / 65536);
+    if (signed) {
+      if (a & 0x80000000) high -= b;
+      if (b & 0x80000000) high -= a;
+    }
+    this.lo = Math.imul(a, b) >>> 0;
+    this.hi = high >>> 0;
+  }
+
+  divide(a, b, signed) {
+    const dividend = signed ? signed32(a) : a;
+    const divisor = signed ? signed32(b) : b;
+    if (divisor === 0) {
+      this.lo = dividend < 0 ? 1 : 0xffffffff;
+      this.hi = a;
+      return;
+    }
+    this.lo = unsigned32(Math.trunc(dividend / divisor));
+    this.hi = unsigned32(dividend % divisor);
+  }
+
+  mergeLoad(address, value, left) {
+    const aligned = unsigned32(address & ~3);
+    const word = this.transfer(aligned, 4, 'read', undefined, address);
+    const byte = address & 3;
+    if (left) {
+      const shift = (3 - byte) * 8;
+      return (value & ~(0xffffffff << shift)) | (word << shift);
+    }
+    const shift = byte * 8;
+    return (value & ~(0xffffffff >>> shift)) | (word >>> shift);
+  }
+
+  mergeStore(address, value, left) {
+    const aligned = unsigned32(address & ~3);
+    const byte = address & 3;
+    const byteMask = left ? 15 >>> (3 - byte) : (15 << byte) & 15;
+    const shifted = left ? value >>> ((3 - byte) * 8) : unsigned32(value << (byte * 8));
+    this.transfer(aligned, 4, 'write', shifted, address, byteMask);
+  }
+
+  checkCoprocessor(cop) {
+    const status = this.cop0[12];
+    if (cop === 0 && !(status & 2)) return;
+    if (cop === 1 || cop === 3 || !(status & (1 << (28 + cop)))) {
+      throw new CPUFault(EX.Coprocessor, undefined, cop);
+    }
+  }
+
+  coprocessor(cop, instruction, rs, rt, rd, value) {
+    this.checkCoprocessor(cop);
+    const registerTransfer = (instruction & 0x7ff) === 0;
+    if (cop === 0) {
+      if (instruction === 0x42000010) {
+        this.cop0[12] = (this.cop0[12] & ~15) | ((this.cop0[12] >>> 2) & 15);
+        return;
+      }
+      if (registerTransfer && (rd === 8 || rd === 12 || rd === 13 || rd === 14)) {
+        if (rs === 0) return this.delayLoad(rt, this.cop0[rd]);
+        if (rs === 4) {
+          if (rd === 13) this.cop0[13] = (this.cop0[13] & ~0x300) | (value & 0x300);
+          if (rd === 12 || rd === 14) this.cop0[rd] = value;
+          return;
+        }
+      }
+    }
+    if (cop === 2) {
+      if (registerTransfer) {
+        if (rs === 0) return this.delayLoad(rt, this.cop2Data[rd]);
+        if (rs === 2) return this.delayLoad(rt, this.cop2Control[rd]);
+        if (rs === 4) { this.cop2Data[rd] = value; return; }
+        if (rs === 6) { this.cop2Control[rd] = value; return; }
+      }
+      if ((instruction & 0x03fffffc) === 0x02000000) {
+        const fn = instruction & 3;
+        if (fn === 1 || fn === 3) return this.project(fn);
+      }
+    }
+    throw new CPUFault(EX.Reserved);
+  }
+
+  project(count) {
+    if (typeof this.bus.projectCop2 !== 'function') throw new CPUFault(EX.Coprocessor, undefined, 2);
+    this.bus.projectCop2(count, this.cop2Data, this.cop2Control);
+  }
+}
+
+if (typeof module !== 'undefined' && module.exports) module.exports = { N32CPU };
+if (typeof globalThis !== 'undefined') globalThis.N32CPU = N32CPU;
+
+function checksum(bytes){
+ let c=-1;
+ for(const b of bytes){c^=b;for(let i=0;i<8;i++)c=(c>>>1)^((c&1)?0xedb88320:0)}
+ return (~c)>>>0
+}
+class Ultra {
+ constructor(disc,ctx,storage){
+  if(disc.length<68||disc.length>1e9)throw Error('Invalid GigaDisc length')
+  const h=new DataView(disc.buffer,disc.byteOffset),size=h.getUint32(4,true),crc=h.getUint32(8,true),entry=h.getUint32(12,true)
+  if(h.getUint32(0,true)!==0x31444755||size<4||size>0x7e0000||size+64>disc.length||entry<65536||entry+4>65536+size||entry%4)throw Error('Invalid UGD1 header')
+  const boot=disc.subarray(64,64+size)
+  if(checksum(boot)!==crc)throw Error('Boot checksum mismatch')
+  this.name=new TextDecoder().decode(disc.subarray(16,64)).split('\0')[0]
+  this.disc=disc;this.ctx=ctx;this.storage=storage;this.key='ultra-'+crc
+  this.ram=new DataView(new ArrayBuffer(8388608))
+  new Uint8Array(this.ram.buffer,65536,size).set(boot)
+  this.save=new DataView(new ArrayBuffer(32768))
+  try{const s=storage?.getItem(this.key);if(s)new Uint8Array(this.save.buffer).set(Uint8Array.from(atob(s),v=>v.charCodeAt(0)))}catch{this.warning='Save unavailable'}
+  this.depth=new Float32Array(76800);this.io=new Uint32Array(32);this.cpu=new N32CPU(this);this.cpu.pc=entry;this.cpu.regs[29]=0x7ffff0
+ }
+ readPrimary(a,w){if(a+w<=8388608)return this.get(this.ram,a,w)}
+ get(m,a,w){return w===4?m.getUint32(a,true):w===2?m.getUint16(a,true):m.getUint8(a)}
+ read(a,w){
+  if(a>=0x10000000&&a+w<=0x10008000)return this.get(this.save,a-0x10000000,w)
+  if(w===4&&a>=0x1f000000&&a<0x1f000080)return this.io[(a-0x1f000000)/4]
+ }
+ writeMaskedWord(a,v,mask){
+  if(a+4>8388608)return false
+  for(let k=0;k<4;k++)if(mask>>k&1)this.ram.setUint8(a+k,v>>>(8*k))
+  return true
+ }
+ write(a,w,v){
+  let m=this.ram
+  if(a>=0x10000000&&a+w<=0x10008000){this.dirty=true;m=this.save;a-=0x10000000}
+  if(a+w<=m.byteLength){
+   if(w===4)m.setUint32(a,v,true);else if(w===2)m.setUint16(a,v,true);else m.setUint8(a,v)
+   return true
+  }
+  if(w!==4||a<0x1f000000||a>=0x1f000080)return false
+  const i=(a-0x1f000000)/4,r=this.io,g=this.ctx
+  r[i]=v
+  if(i===28)return this.textured(r[28],r[29])
+  if(this.image&&[0,1,19,22].includes(i)){g.putImageData(this.image,0,0);this.image=null}
+  if(i===0)this.depth.fill(0)
+  if(i===1)this.cpu.halt()
+  if(i===26){
+   const off=r[24],dst=r[25],len=r[26]
+   r[27]=+(len>65536||off+len>this.disc.length||dst+len>8388608)
+   if(!r[27])new Uint8Array(this.ram.buffer,dst,len).set(this.disc.subarray(off,off+len))
+  }
+  if(i===0||i===19||i===22){
+   g.fillStyle='#'+(v&0xffffff).toString(16).padStart(6,'0')
+   if(!i)g.fillRect(0,0,320,240)
+   else if(i===22)g.fillRect(r[20]<<16>>16,r[20]>>16,r[21]&65535,r[21]>>>16)
+   else{
+    g.beginPath();g.moveTo(r[16]<<16>>16,r[16]>>16)
+    for(let j=17;j<19;j++)g.lineTo(r[j]<<16>>16,r[j]>>16)
+    g.closePath();g.fill()
+   }
+  }
+  return true
+ }
+ // Guest supplies screen coordinates, positive camera distance and texel coordinates.
+ textured(ptr,tex){
+  if((ptr|tex)&3||ptr+60>8388608||tex+16384>8388608)return false
+  const v=new Int32Array(this.ram.buffer,ptr,15),t=new Uint32Array(this.ram.buffer,tex,4096)
+  const [a,b,z,u,w,c,d,h,s,r,e,f,k,m,n]=v
+  if(z<=0||h<=0||k<=0||v.some(q=>Math.abs(q)>65535))return false
+  const det=(d-f)*(a-e)+(e-c)*(b-f)
+  if(!det)return true
+  if(!this.image){
+   this.image=this.ctx.getImageData(0,0,320,240)
+   this.pixels=new Uint32Array(this.image.data.buffer)
+  }
+  const x0=Math.max(0,Math.min(a,c,e)),x1=Math.min(320,Math.max(a,c,e))
+  const y0=Math.max(0,Math.min(b,d,f)),y1=Math.min(240,Math.max(b,d,f))
+  for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
+   const A=((d-f)*(x+.5-e)+(e-c)*(y+.5-f))/det
+   const B=((f-b)*(x+.5-e)+(a-e)*(y+.5-f))/det,C=1-A-B
+   if(A< -1e-8||B< -1e-8||C< -1e-8)continue
+   const i=y*320+x,L=A/z,M=B/h,N=C/k,q=L+M+N
+   if(q<=this.depth[i])continue
+   this.depth[i]=q
+   const tx=Math.floor((L*u+M*s+N*m)/q)&63,ty=Math.floor((L*w+M*r+N*n)/q)&63
+   const color=t[ty*64+tx]
+   this.pixels[i]=0xff000000|(color&255)<<16|(color&65280)|(color>>>16&255)
+  }
+  return true
+ }
+ diagnostic(d){throw Error('CPU exception at $'+d.pc.toString(16))}
+ frame(){
+  this.cpu.sleeping=false;this.cpu.runCycles(1500000)
+  if(!this.cpu.sleeping)throw Error('Frame exceeded 1.5M clocks')
+  this.io[3]++
+  if(this.dirty){
+   try{this.storage.setItem(this.key,btoa(String.fromCharCode(...new Uint8Array(this.save.buffer))))}catch{this.warning='Save unavailable'}
+   this.dirty=false
+  }
+ }
+}
+if(typeof module!=='undefined')module.exports=Ultra
+
+const $=s=>document.querySelector(s),canvas=$('canvas'),ctx=canvas.getContext('2d'),keys=new Set()
+const demoDisc=Uint8Array.from(atob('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'),c=>c.charCodeAt(0))
+const prismDisc=Uint8Array.from(atob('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'),c=>c.charCodeAt(0))
+$('#prism').onclick=()=>boot(prismDisc)
+let u,paused=false,fault=false,ac,osc,gain,sound=false,last=0,store
+try{store=localStorage}catch{}
+function boot(d){
+ try{
+  const next=new Ultra(d,ctx,store)
+  u=next;fault=false;keys.clear();$('h2').textContent=u.name
+  $('#guide').hidden=d!==demoDisc;$('#keys').hidden=d!==demoDisc&&d!==prismDisc
+  $('#keys').innerText=d===prismDisc?'Textured 3D test\n← → to change rotation\nSpace to pause':'Enter to launch\n← → or left stick to steer\nSpace to pause'
+  $('#status').textContent='Ready · '+d.length.toLocaleString()+' bytes'
+  pause(false)
+ }catch(e){$('#status').textContent=e.message}
+}
+function pause(v){paused=v;$('#pause').textContent=v?'Resume':'Pause';if(gain)gain.gain.value=0}
+$('#demo').onclick=()=>boot(demoDisc)
+$('#reset').onclick=()=>boot(u.disc)
+$('#pause').onclick=()=>pause(!paused)
+$('#full').onclick=()=>canvas.requestFullscreen()
+$('#load').onclick=()=>$('input').click()
+$('input').onchange=async e=>{
+ try{const f=e.target.files[0];if(!f)return;if(f.size>1e9)throw Error('Over 1 GB');boot(new Uint8Array(await f.arrayBuffer()))}
+ catch(err){$('#status').textContent=err.message}finally{e.target.value=''}
+}
+$('#sound').onclick=()=>{
+ if(!ac){ac=new AudioContext();osc=ac.createOscillator();gain=ac.createGain();gain.gain.value=0;osc.type='triangle';osc.connect(gain).connect(ac.destination);osc.start()}
+ ac.resume();sound=!sound;$('#sound').textContent=sound?'Sound on':'Sound off'
+}
+const audio=$('audio')
+$('#music').onclick=()=>$('input[multiple]').click()
+$('input[multiple]').onchange=e=>{
+ const tracks=Array.from(e.target.files);if(!tracks.length)return
+ pause(true);audio.hidden=false
+ function play(){if(audio.src)URL.revokeObjectURL(audio.src);if(tracks.length){audio.src=URL.createObjectURL(tracks.shift());audio.play()}}
+ audio.onended=play;play()
+}
+const codes=['ArrowLeft','ArrowRight','Enter','ArrowUp','ArrowDown','KeyZ','KeyX','KeyA','KeyS','KeyQ','KeyW','Digit1','Digit2']
+onkeydown=e=>{
+ if(e.target===audio||e.target.tagName==='A')return
+ if(e.code==='Space'||codes.includes(e.code)){e.preventDefault();keys.add(e.code);if(!e.repeat&&e.code==='Space')pause(!paused)}
+}
+onkeyup=e=>keys.delete(e.code)
+onblur=()=>keys.clear()
+document.onvisibilitychange=()=>{last=0;if(document.hidden&&gain)gain.gain.value=0}
+function tick(now){
+ requestAnimationFrame(tick)
+ if(paused||fault||document.hidden)return
+ if(now-last<16.5)return
+ last=now-last>50?now:last+1000/60
+ try{
+ const pads=Array.from(navigator.getGamepads?.()||[]).filter(Boolean)
+ for(let i=0;i<4;i++){
+  const p=pads[i];let bits=0,axes=0
+  for(let j=0;j<13;j++)if((!i&&keys.has(codes[j]))||p?.buttons[[14,15,9,12,13,0,1,2,3,4,5,6,7][j]]?.pressed)bits|=1<<j
+  for(let j=0;j<4;j++){let a=p?.axes[j]||0;if(Math.abs(a)>.15)axes|=(Math.round(a*127)&255)<<(8*j)}
+  u.io[4+i]=bits;u.io[8+i]=axes
+ }
+ u.frame()
+ if(gain){osc.frequency.value=Math.min(16000,u.io[2]);gain.gain.value=sound&&u.io[2] ? .045 : 0}
+ $('#ports').textContent='P1  '+[1,2,3].map(i=>pads[i]?'P'+(i+1):'○').join('  ')
+ if(u.warning)$('#status').textContent=u.warning
+ }catch(e){fault=true;pause(true);$('#status').textContent=String(e)}
+}
+boot(demoDisc);requestAnimationFrame(tick)
+
+</script></html>

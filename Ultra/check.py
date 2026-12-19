@@ -1,0 +1,30 @@
+import sys
+sys.stdout.reconfigure(encoding='utf8')
+from playwright.sync_api import sync_playwright
+from pathlib import Path
+with sync_playwright() as p:
+ b=p.chromium.launch(channel="msedge")
+ page=b.new_page(viewport={'width':1080,'height':780})
+ page.on('pageerror',lambda e:print(e))
+ page.goto(Path('Ultra Nintendo.html').resolve().as_uri())
+ page.wait_for_timeout(500)
+ print(page.inner_text('body')[:300])
+ page.screenshot(path='Preview.png')
+ page.keyboard.down('ArrowLeft')
+ page.wait_for_timeout(350)
+ page.keyboard.up('ArrowLeft')
+ print(page.evaluate('[u.io[2],u.io[3],u.cpu.activeCycles]'))
+ page.click('#pause')
+ page.click('#prism')
+ page.wait_for_timeout(600)
+ print(page.inner_text('#status'),page.evaluate('u.io[3]'))
+ page.locator('canvas').screenshot(path='Prism.png')
+ assert page.evaluate('u.io[3]>5 && !fault && u.depth.some(x=>x>0)')
+
+ page.set_input_files('input:not([multiple])','Probe.ugd')
+ page.wait_for_timeout(200)
+ print(page.inner_text('h2'))
+ page.click('a')
+ page.wait_for_timeout(850)
+ print(page.title(),page.inner_text('body')[:120])
+ b.close()
