@@ -4,7 +4,7 @@
 
 [![Seabird coastal flight](Preview.png)](https://imperishableneet.github.io/player-two-start-ultra-nintendo/)
 
-[SNES-CD](https://imperishableneet.github.io/player-two-start-snes-cd/) · [Field Station 32 (N32)](https://imperishableneet.github.io/field-station-32/) · [Theseus Field Copy](https://imperishableneet.github.io/theseus-field-copy/)
+[Nintendo Playstation](https://imperishableneet.github.io/player-two-start-nintendo-playstation/) · [Compatibility lab](https://imperishableneet.github.io/player-two-start-nintendo-playstation/Compatibility/Report.html) · [SNES-CD](https://imperishableneet.github.io/player-two-start-snes-cd/) · [Field Station 32 (N32)](https://imperishableneet.github.io/field-station-32/) · [Theseus Field Copy](https://imperishableneet.github.io/theseus-field-copy/)
 
 Extract the folder and open **Ultra Nintendo Rev 2.html** in a desktop browser. No installation or network is required. Keep SNES-CD.html beside it for the legacy player. The two built-in programs execute guest SuperH machine code. No game-specific drawing code runs in the browser shell.
 
